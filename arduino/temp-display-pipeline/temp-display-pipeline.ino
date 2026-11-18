@@ -14,22 +14,28 @@ constexpr uint8_t LCD_SCL_PIN = 5;    // GP5, physical pin 7
 constexpr unsigned long UPDATE_INTERVAL_MS = 1000UL;
 constexpr uint8_t DISPLAY_LENGTH = 20;
 constexpr uint8_t DISPLAY_HEIGHT = 4;
-constexpr double TARGET_C = 25.0;
-const double RANGES_C[] = {0.5, 4.0, 10.0};
-constexpr uint8_t RANGE_COUNT = sizeof(RANGES_C) / sizeof(RANGES_C[0]);
+constexpr float LOWER_LIMIT_C = 2.0f;
+constexpr float UPPER_LIMIT_C = 8.0f;
+constexpr uint8_t DIVIDER_CHAR = 0;
+constexpr uint8_t TIMER_COLUMN = DISPLAY_LENGTH - 8;
 
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
 LiquidCrystal_I2C lcd(0x27, DISPLAY_LENGTH, DISPLAY_HEIGHT);
 
-uint8_t plusMinusChar[8] = {
-  0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000, 0b11111, 0b00000
+uint8_t dividerChar[8] = {
+  0b11111, 0b11111, 0b11111, 0b11111,
+  0b11111, 0b11111, 0b11111, 0b11111
 };
 
 unsigned long lastUpdateStartedMs = 0;
 unsigned long lastSampleMs = 0;
 uint64_t totalMs = 0;
-uint64_t outsideRangeMs[RANGE_COUNT] = {};
+uint64_t outsideRangeMs = 0;
+uint64_t validSampleCount = 0;
+float minimumTemperatureC = 0.0f;
+float maximumTemperatureC = 0.0f;
+double averageTemperatureC = 0.0;
 float previousTemperatureC = 0.0;
 bool previousSampleValid = false;
 bool haveSample = false;
@@ -48,28 +54,64 @@ void printDuration(uint64_t durationMs) {
   lcd.print(text);
 }
 
+// Each temperature occupies four columns plus a degree symbol.
+void printTemperature(double temperatureC, bool available) {
+  char text[16];
+  if (!available) {
+    lcd.print(F("----"));
+  } else if (snprintf(text, sizeof(text), "%4.1f", temperatureC) == 4) {
+    lcd.print(text);
+  } else {
+    // Keep readings outside the four-column format from overwriting labels.
+    lcd.print(F("####"));
+  }
+  lcd.write(static_cast<uint8_t>(0xDF));
+}
+
+void recordTemperature(float temperatureC) {
+  if (validSampleCount == 0) {
+    minimumTemperatureC = temperatureC;
+    maximumTemperatureC = temperatureC;
+  } else {
+    if (temperatureC < minimumTemperatureC) minimumTemperatureC = temperatureC;
+    if (temperatureC > maximumTemperatureC) maximumTemperatureC = temperatureC;
+  }
+  ++validSampleCount;
+  // Running arithmetic mean avoids retaining samples or an ever-growing sum.
+  averageTemperatureC += (temperatureC - averageTemperatureC) / validSampleCount;
+}
+
 void printDisplay(float temperatureC, bool valid) {
-  for (uint8_t i = 0; i < RANGE_COUNT; ++i) {
-    lcd.setCursor(0, i);
-    lcd.print(TARGET_C, 0);
-    lcd.write(static_cast<uint8_t>(1));
-    lcd.print(RANGES_C[i], 1);
-    lcd.write(static_cast<uint8_t>(0xDF));
-    lcd.print(F("C     "));
-    lcd.setCursor(DISPLAY_LENGTH - 8, i);
-    printDuration(outsideRangeMs[i]);
+  const bool haveStatistics = validSampleCount > 0;
+
+  // Columns: MIN/MAX at 0, temperature at 4, divider at 9,
+  // CURR/AVG at 10, and temperature at 15. Rewrite every cell each refresh.
+  lcd.setCursor(0, 0);
+  lcd.print(F("MIN "));
+  printTemperature(minimumTemperatureC, haveStatistics);
+  lcd.write(DIVIDER_CHAR);
+  lcd.print(F("CURR "));
+  if (valid) {
+    printTemperature(temperatureC, true);
+  } else {
+    lcd.print(F("ERR  "));
   }
 
-  // Live temperature on the left; total elapsed time on the right.
+  lcd.setCursor(0, 1);
+  lcd.print(F("MAX "));
+  printTemperature(maximumTemperatureC, haveStatistics);
+  lcd.write(DIVIDER_CHAR);
+  lcd.print(F("AVG  "));
+  printTemperature(averageTemperatureC, haveStatistics);
+
+  lcd.setCursor(0, 2);
+  lcd.print(F("<2 OR >8    "));
+  lcd.setCursor(TIMER_COLUMN, 2);
+  printDuration(outsideRangeMs);
+
   lcd.setCursor(0, 3);
-  lcd.print(F("            "));
-  lcd.setCursor(0, 3);
-  if (valid) {
-    lcd.print(F("TOTAL"));
-  } else {
-    lcd.print(F("SENSOR ERROR"));
-  }
-  lcd.setCursor(DISPLAY_LENGTH - 8, 3);
+  lcd.print(F("TOTAL       "));
+  lcd.setCursor(TIMER_COLUMN, 3);
   printDuration(totalMs);
 }
 
@@ -100,12 +142,9 @@ void updateTemperature() {
     totalMs += elapsedMs;
     // Discard intervals touching an invalid reading instead of guessing.
     if (previousSampleValid && valid) {
-      for (uint8_t i = 0; i < RANGE_COUNT; ++i) {
-        // Preserve the SD pipeline's inclusive, outside-range comparison.
-        if (previousTemperatureC <= TARGET_C - RANGES_C[i] ||
-            previousTemperatureC >= TARGET_C + RANGES_C[i]) {
-          outsideRangeMs[i] += elapsedMs;
-        }
+      if (previousTemperatureC < LOWER_LIMIT_C ||
+          previousTemperatureC > UPPER_LIMIT_C) {
+        outsideRangeMs += elapsedMs;
       }
     }
   }
@@ -114,6 +153,9 @@ void updateTemperature() {
   previousTemperatureC = temperatureC;
   previousSampleValid = valid;
   haveSample = true;
+  if (valid) {
+    recordTemperature(temperatureC);
+  }
   printDisplay(temperatureC, valid);
 
   if (valid) {
@@ -125,7 +167,7 @@ void updateTemperature() {
     Serial.print(F("OneWire presence on GP22: "));
     Serial.println(oneWire.reset() ? F("YES") : F("NO"));
     Serial.println(F("Check sensor power, GP22 data, ground, and 4.7k pull-up."));
-    Serial.println(F("Rescanning at the next 5-second update."));
+    Serial.println(F("Rescanning at the next 1-second update."));
   }
 }
 
@@ -135,11 +177,11 @@ void setup() {
   Wire.setSCL(LCD_SCL_PIN);
   lcd.init();
   lcd.backlight();
-  lcd.createChar(1, plusMinusChar);
+  lcd.createChar(DIVIDER_CHAR, dividerChar);
   lcd.clear();
   initializeTemperatureSensor();
 
-  // Show the first reading immediately, then start one conversion every 5 s.
+  // Show the first reading immediately, then start one conversion every second.
   lastUpdateStartedMs = millis();
   updateTemperature();
 }
